@@ -787,8 +787,8 @@ void FrameGenPresenter::Start(XrSession session, const void* binding_chain, cons
         // Without the capture DLL nothing is ever generated.
         const char* only = std::getenv("VECTORXR_FRAMEGEN_GAME_MOTION_ONLY");
         game_motion_only_ = only && std::string(only) == "1";
-        // WITH_OSD=1: the vectors are used only while the OSD is shown (a flight toggles it to compare them with the
-        // measured motion); the OSD's Frame Generation row shows "Using Vectors" while they are.
+        // WITH_OSD=1: this fork's changes (the vectors, hold_untrusted, photometric_neighborhood) are on only while the OSD
+        // is shown, for an A/B flight; the OSD's Frame Generation row shows "Using Vectors" while the vectors are.
         const char* with_osd = std::getenv("VECTORXR_FRAMEGEN_GAME_MOTION_WITH_OSD");
         game_motion_with_osd_ = with_osd && std::string(with_osd) == "1";
         // Experiments: FORCE keeps the best game vector even where no motion
@@ -6456,6 +6456,8 @@ bool FrameGenPresenter::Generate(const XrCompositionLayerProjection& projection,
         tuning.flow_view_fine = flow_view_fine_;
         tuning.artifact_suppression = settings_.artifact_suppression;
         tuning.motion_limit_percent = settings_.motion_limit_percent;
+        tuning.hold_untrusted = ModsLive();
+        tuning.photometric_neighborhood = ModsLive();
         tuning.generated = static_cast<std::uint8_t>(count);
         for (std::size_t index = 0; index < count; ++index) {
             tuning.fractions[index] = fractions[index];
