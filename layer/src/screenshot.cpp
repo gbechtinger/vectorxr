@@ -618,6 +618,8 @@ struct GameDepthEye {
     std::uint32_t saved_y{0};
     std::uint32_t saved_width{0};
     std::uint32_t saved_height{0};
+    // Phase 1's pinned copy of the press frame (the ring may turn after it).
+    ComPtr<ID3D11Texture2D> staging;
 };
 
 mvcapture::Reader& GameDepthReader() {
@@ -764,6 +766,13 @@ void SaveScreenshotGameDepth(std::vector<GameDepthEye> eyes, XrTime display_time
             const mvcapture::Block* block = reader.Get();
             fence = block ? GameDepthFence(device, block->fence_handle) : nullptr;
         }
+        // One immediate context, used by one save at a time. Held for both
+        // phases: pinning every eye (phase 1) must not wait on another save.
+        std::scoped_lock device_lock(device_mutex);
+        // Phase 1: copy each eye's press frame into our own staging texture,
+        // back to back, so the ring may turn freely once queued. (Reading
+        // and writing one eye fully before the next let the second eye's
+        // frame be overwritten: three evaluations of a slot reuse its ring.)
         for (GameDepthEye& eye : eyes) {
             // The press's own evaluation (snapshotted in
             // CaptureScreenshotGameDepth), never a newer one: the PNGs and
@@ -771,8 +780,6 @@ void SaveScreenshotGameDepth(std::vector<GameDepthEye> eyes, XrTime display_time
             const mvcapture::SlotInfo info = eye.at_press;
             eye.saved_info = info;
             eye.have_saved_info = true;
-            // One immediate context, used by one save at a time.
-            std::scoped_lock device_lock(device_mutex);
             const auto fail = [&](const std::string& why) { eye.error = why; };
             if (info.ring_index >= mvcapture::kRing) {
                 fail("the capture slot names no ring");
@@ -846,15 +853,31 @@ void SaveScreenshotGameDepth(std::vector<GameDepthEye> eyes, XrTime display_time
             staging.BindFlags = 0;
             staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             staging.MiscFlags = 0;
-            ComPtr<ID3D11Texture2D> readback;
-            result = device.device->CreateTexture2D(&staging, nullptr, &readback);
+            result = device.device->CreateTexture2D(&staging, nullptr, &eye.staging);
             if (FAILED(result)) {
                 fail(Failure("Creating the depth staging texture", result));
                 continue;
             }
-            device.context->CopyResource(readback.Get(), texture.Get());
+            device.context->CopyResource(eye.staging.Get(), texture.Get());
+            eye.saved_x = x;
+            eye.saved_y = y;
+            eye.saved_width = width;
+            eye.saved_height = height;
+        }
+        // Phase 2: read the pinned copies back and write the files.
+        for (GameDepthEye& eye : eyes) {
+            if (!eye.staging) continue;
+            const auto fail = [&](const std::string& why) {
+                eye.error = why;
+                eye.saved_width = 0;
+                eye.saved_height = 0;
+            };
+            const std::uint32_t x = eye.saved_x;
+            const std::uint32_t y = eye.saved_y;
+            const std::uint32_t width = eye.saved_width;
+            const std::uint32_t height = eye.saved_height;
             D3D11_MAPPED_SUBRESOURCE map{};
-            result = device.context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &map);
+            HRESULT result = device.context->Map(eye.staging.Get(), 0, D3D11_MAP_READ, 0, &map);
             if (FAILED(result)) {
                 fail(Failure("Mapping the depth staging texture", result));
                 continue;
@@ -873,7 +896,7 @@ void SaveScreenshotGameDepth(std::vector<GameDepthEye> eyes, XrTime display_time
                 out.close();
                 wrote = static_cast<bool>(out);
             }
-            device.context->Unmap(readback.Get(), 0);
+            device.context->Unmap(eye.staging.Get(), 0);
             if (!wrote) {
                 std::error_code ignored;
                 std::filesystem::remove(temporary, ignored);
@@ -886,10 +909,6 @@ void SaveScreenshotGameDepth(std::vector<GameDepthEye> eyes, XrTime display_time
                      std::to_string(code) + ")");
                 continue;
             }
-            eye.saved_x = x;
-            eye.saved_y = y;
-            eye.saved_width = width;
-            eye.saved_height = height;
             eye.saved = true;
         }
         // The sidecar: what each raw file is, so it can be paired with its
