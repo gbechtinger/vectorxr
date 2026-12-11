@@ -16952,6 +16952,29 @@ bool OpenXrLayer::LookupSubmittedSwapchainLocked(XrSwapchain swapchain, Submitte
     return false;
 }
 
+namespace {
+
+// The camera the game submitted for `view_index`, from `frame`'s first
+// projection layer with views (the layer ResolveSubmittedViews reads).
+ScreenshotDepthCamera ScreenshotCameraForView(const XrFrameEndInfo& frame, std::uint32_t view_index) {
+    ScreenshotDepthCamera camera;
+    if (!frame.layers) return camera;
+    for (std::uint32_t i = 0; i < frame.layerCount; ++i) {
+        const auto* base = frame.layers[i];
+        if (!base || base->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION) continue;
+        const auto* projection = reinterpret_cast<const XrCompositionLayerProjection*>(base);
+        if (!projection->views || projection->viewCount == 0) continue;
+        if (view_index < projection->viewCount) {
+            camera.pose = projection->views[view_index].pose;
+            camera.fov = projection->views[view_index].fov;
+        }
+        break;
+    }
+    return camera;
+}
+
+} // namespace
+
 void OpenXrLayer::UpdateScreenshotsLocked(const XrFrameEndInfo& frame, bool held) {
     if (const std::optional<ScreenshotResult> result = screenshot_.Poll(submitted_images_.get())) {
         std::string files;
@@ -17073,7 +17096,7 @@ void OpenXrLayer::UpdateScreenshotsLocked(const XrFrameEndInfo& frame, bool held
         for (ScreenshotEye& eye : eyes) eye = ScreenshotEye{eye.view_index, eye.letter};
     }
     if (press == 0 &&
-        !screenshot_.Begin(*submitted_images_, views, eyes, std::move(folder), current_exe_name_, problem, &press)) {
+        !screenshot_.Begin(*submitted_images_, views, eyes, folder, current_exe_name_, problem, &press)) {
         return refuse(problem);
     }
     screenshot_sounds_[press] = binding.sound;
@@ -17087,6 +17110,20 @@ void OpenXrLayer::UpdateScreenshotsLocked(const XrFrameEndInfo& frame, bool held
     logger_.Info("Screenshot via " + BindingLabel(binding) + ": saving " + sizes + " to " +
                  (custom_folder ? "the folder set, " + settings.folder : std::string("VectorXR in the Pictures folder")) +
                  ".");
+    // Beside the PNGs: the DLSS depth the mvcapture capture DLL shares
+    // (games such as DCS submit none to this layer). Extra only: it cannot
+    // fail the press, and snapshots nothing but the slots' scalars here.
+    {
+        std::vector<ScreenshotDepthEye> depth_eyes;
+        for (const ScreenshotEye& eye : eyes) {
+            depth_eyes.push_back({eye, ScreenshotCameraForView(frame, eye.view_index)});
+        }
+        std::string depth_error;
+        if (!CaptureScreenshotGameDepth(depth_eyes, frame.displayTime, current_exe_name_, folder, &logger_,
+                                        depth_error)) {
+            logger_.Info("Screenshots: no game depth beside this one (" + depth_error + ").");
+        }
+    }
     if (views.size() > 2 && !screenshot_quad_logged_) {
         screenshot_quad_logged_ = true;
         logger_.Info(with_focus

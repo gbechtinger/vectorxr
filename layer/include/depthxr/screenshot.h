@@ -84,6 +84,32 @@ std::filesystem::path PicturesFolder();
 // Where a press's files go. Called on the worker thread, once for a press.
 using ScreenshotFolderSource = std::function<std::filesystem::path()>;
 
+// The camera of one saved eye, as the game submitted it (the projection
+// view's pose and field of view in `frame`): for the depth sidecar below.
+struct ScreenshotDepthCamera {
+    XrPosef pose{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    XrFovf fov{};
+};
+struct ScreenshotDepthEye {
+    ScreenshotEye eye;
+    ScreenshotDepthCamera camera;
+};
+
+// Extra beside a screenshot press (it never touches the eyes' PNGs): the
+// depth the game's DLSS was given, as the VectorXR mvcapture capture DLL
+// (mvcapture/shared.h) publishes it in shared memory — games such as DCS
+// submit no depth to OpenXR, so the projection layer carries none to read.
+// Snapshots the capture DLL's slots on the calling thread (one consistent
+// copy per eye, no GPU or file wait) and, when a slot holds depth, saves
+// each eye's depth as raw float32 (`<png stem>_depth.raw`, the buffer's own
+// values) and one JSON sidecar with the slot and camera metadata, in the
+// same folder as the PNGs, on a worker thread. False with `error` (nothing
+// enqueued) when the capture DLL is not loaded, exports no depth, or a
+// previous depth save is still running; the PNGs are saved either way.
+bool CaptureScreenshotGameDepth(const std::vector<ScreenshotDepthEye>& eyes, XrTime display_time,
+                                const std::string& exe_name, ScreenshotFolderSource folder, Logger* logger,
+                                std::string& error);
+
 // Writes 8-bit RGBA pixels (alpha ignored: the file is opaque) as a PNG, to a
 // temporary file beside `path` moved over it when complete. Uses the Windows
 // Imaging Component: the calling thread must have COM initialized.

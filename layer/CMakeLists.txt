@@ -158,6 +158,9 @@ if(WIN32 AND DEPTHXR_BUILD_LAYER)
         src/submitted_image_mirror.cpp src/submitted_image_vulkan.cpp src/mirror.cpp
         src/mirror_window.cpp src/screenshot.cpp)
     target_include_directories(depthxr_imaging PUBLIC include)
+    # The screenshot depth save reads the capture DLL's shared block
+    # (mvcapture/shared.h, header-only; its reader needs nothing linked).
+    target_include_directories(depthxr_imaging PRIVATE "${PROJECT_SOURCE_DIR}/mvcapture/include")
     target_compile_features(depthxr_imaging PUBLIC cxx_std_20)
     target_compile_definitions(depthxr_imaging PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX XR_USE_GRAPHICS_API_D3D11 XR_USE_GRAPHICS_API_D3D12)
     # Only the Vulkan mirror's source sees OpenXR's Vulkan types (the Vulkan

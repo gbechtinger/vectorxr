@@ -1,4 +1,7 @@
 #include <windows.h>
+#include <d3d11_4.h>
+#include <d3dcommon.h>
+#include <dxgi1_2.h>
 #include <shlobj.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -7,9 +10,16 @@
 
 #include "depthxr/atomic_file.h"
 #include "depthxr/config_path.h"
+#include "depthxr/logger.h"
+#include "mvcapture/shared.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <new>
 #include <system_error>
 
@@ -582,6 +592,426 @@ void ScreenshotCapture::WorkerLoop() {
         }
     }
     if (SUCCEEDED(com)) CoUninitialize();
+}
+
+// ------------------------------------------------------------ game depth
+// The depth beside a screenshot (CaptureScreenshotGameDepth): the capture
+// DLL's shared DLSS depth, read back and written by one worker thread per
+// press. Nothing here touches ScreenshotCapture or its PNGs: a press whose
+// depth cannot be had only loses these files.
+
+namespace {
+
+struct GameDepthEye {
+    ScreenshotDepthEye request;
+    std::uint32_t slot{0};
+    mvcapture::SlotInfo at_press{};
+    mvcapture::SlotInfo saved_info{};
+    bool have_saved_info{false};
+    std::string file_name; // `<stem>_<time>_<eye>_depth.raw`
+    bool saved{false};
+    std::string error;
+    std::uint32_t format{0};
+    std::uint32_t texture_width{0};
+    std::uint32_t texture_height{0};
+    std::uint32_t saved_x{0};
+    std::uint32_t saved_y{0};
+    std::uint32_t saved_width{0};
+    std::uint32_t saved_height{0};
+};
+
+mvcapture::Reader& GameDepthReader() {
+    static mvcapture::Reader reader;
+    return reader;
+}
+
+// VECTORXR_SCREENSHOT_DEPTH_SWAP=1: the DLL's slots run R then L (the saved
+// files name the slot they came from either way).
+bool GameDepthSlotsSwapped() {
+    static const bool swapped = [] {
+        const char* value = std::getenv("VECTORXR_SCREENSHOT_DEPTH_SWAP");
+        return value && std::string(value) == "1";
+    }();
+    return swapped;
+}
+
+std::atomic<int> game_depth_running_{0};
+
+// One Direct3D 11 device on the capture DLL's adapter, made on the first
+// depth save and kept: the shared textures are that device's already, so
+// they open here by their NT handles (same process, no duplication).
+struct GameDepthDevice {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11Device1> device1;
+    ComPtr<ID3D11Device5> device5;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Fence> fence;
+    std::uint64_t fence_handle{0};
+};
+
+bool EnsureGameDepthDevice(GameDepthDevice& out, std::string& error) {
+    if (out.device) return true;
+    const mvcapture::Block* block = GameDepthReader().Get();
+    if (!block) {
+        error = "the capture DLL's block is not open";
+        return false;
+    }
+    const LUID wanted{block->adapter_luid_low, block->adapter_luid_high};
+    ComPtr<IDXGIFactory1> factory;
+    HRESULT result = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    ComPtr<IDXGIAdapter> adapter;
+    for (UINT index = 0; SUCCEEDED(result) && !adapter; ++index) {
+        ComPtr<IDXGIAdapter> candidate;
+        result = factory->EnumAdapters(index, &candidate);
+        if (FAILED(result)) break;
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(candidate->GetDesc(&desc)) && desc.AdapterLuid.LowPart == wanted.LowPart &&
+            desc.AdapterLuid.HighPart == wanted.HighPart) {
+            adapter = candidate;
+        }
+    }
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D_FEATURE_LEVEL level{};
+    result = SUCCEEDED(result) || adapter
+                 ? D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                     D3D11_SDK_VERSION, &device, &level, &context)
+                 : result;
+    if (FAILED(result)) {
+        error = Failure("Creating the device for the game depth", result);
+        return false;
+    }
+    out.device = device;
+    out.context = context;
+    device.As(&out.device1);
+    device.As(&out.device5);
+    return out.device1 != nullptr;
+}
+
+// The shared fence, opened once per capture DLL device.
+ComPtr<ID3D11Fence> GameDepthFence(GameDepthDevice& device, std::uint64_t handle) {
+    if (!device.device5 || !handle) return nullptr;
+    if (device.fence && device.fence_handle == handle) return device.fence;
+    ComPtr<ID3D11Fence> fence;
+    if (SUCCEEDED(device.device5->OpenSharedFence(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)),
+                                                  IID_PPV_ARGS(&fence)))) {
+        device.fence = fence;
+        device.fence_handle = handle;
+    }
+    return device.fence;
+}
+
+std::string JsonEscape(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (const char c : text) {
+        if (c == '\\' || c == '"') {
+            out += '\\';
+            out += c;
+        } else if (static_cast<unsigned char>(c) < 0x20) {
+            char code[8];
+            sprintf_s(code, "\\u%04x", static_cast<unsigned char>(c));
+            out += code;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::string JsonFloat(float value) {
+    if (!std::isfinite(value)) return "null";
+    char text[32];
+    sprintf_s(text, "%.9g", static_cast<double>(value));
+    return text;
+}
+
+void SaveScreenshotGameDepth(std::vector<GameDepthEye> eyes, XrTime display_time, std::string json_name,
+                             ScreenshotFolderSource folder, Logger* logger) {
+    struct Running {
+        ~Running() { game_depth_running_.fetch_sub(1, std::memory_order_acq_rel); }
+    } running;
+    const auto note = [&](bool failed, const std::string& line) {
+        if (!logger) return;
+        if (failed) {
+            logger->Error(line);
+        } else {
+            logger->Info(line);
+        }
+    };
+    try {
+        const std::filesystem::path folder_path = folder ? folder() : std::filesystem::path{};
+        if (folder_path.empty()) {
+            note(true, "Screenshot game depth not captured: there is no folder to save to");
+            return;
+        }
+        std::error_code created;
+        std::filesystem::create_directories(folder_path, created);
+        mvcapture::Reader& reader = GameDepthReader();
+        static GameDepthDevice device;
+        static std::mutex device_mutex;
+        ComPtr<ID3D11Fence> fence;
+        {
+            std::scoped_lock lock(device_mutex);
+            std::string error;
+            if (!EnsureGameDepthDevice(device, error)) {
+                for (GameDepthEye& eye : eyes) eye.error = error;
+                note(true, "Screenshot game depth not captured: " + error);
+                return;
+            }
+            const mvcapture::Block* block = reader.Get();
+            fence = block ? GameDepthFence(device, block->fence_handle) : nullptr;
+        }
+        for (GameDepthEye& eye : eyes) {
+            // The ring may have turned while this save queued: save the
+            // newest published evaluation, and say which one it was.
+            mvcapture::SlotInfo info = eye.at_press;
+            mvcapture::SlotInfo fresh{};
+            if (reader.ReadSlot(eye.slot, fresh) && fresh.frame_seq >= info.frame_seq) info = fresh;
+            eye.saved_info = info;
+            eye.have_saved_info = true;
+            // One immediate context, used by one save at a time.
+            std::scoped_lock device_lock(device_mutex);
+            const auto fail = [&](const std::string& why) { eye.error = why; };
+            if (info.ring_index >= mvcapture::kRing) {
+                fail("the capture slot names no ring");
+                continue;
+            }
+            const std::uint64_t handle = info.depth_handle[info.ring_index];
+            if (!handle) {
+                fail("the capture slot holds no depth texture");
+                continue;
+            }
+            if (fence && info.fence_value != 0) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                while (fence->GetCompletedValue() < info.fence_value && std::chrono::steady_clock::now() < deadline) {
+                    Sleep(1);
+                }
+                if (fence->GetCompletedValue() < info.fence_value) {
+                    fail("the capture DLL's copy did not finish in time");
+                    continue;
+                }
+            }
+            ComPtr<ID3D11Texture2D> texture;
+            HRESULT result = device.device1->OpenSharedResource1(
+                reinterpret_cast<HANDLE>(static_cast<uintptr_t>(handle)), IID_PPV_ARGS(&texture));
+            if (FAILED(result)) {
+                fail(Failure("Opening the shared depth texture", result));
+                continue;
+            }
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            eye.format = desc.Format;
+            eye.texture_width = desc.Width;
+            eye.texture_height = desc.Height;
+            if (desc.Format != DXGI_FORMAT_R32_FLOAT) {
+                fail("the depth texture's format " + std::to_string(desc.Format) + " is not R32_FLOAT");
+                continue;
+            }
+            if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1) {
+                fail("the depth texture is an array or multisampled");
+                continue;
+            }
+            std::uint32_t x = info.depth_base_x;
+            std::uint32_t y = info.depth_base_y;
+            std::uint32_t width = info.render_width;
+            std::uint32_t height = info.render_height;
+            if (width == 0 || height == 0) {
+                x = 0;
+                y = 0;
+                width = desc.Width;
+                height = desc.Height;
+            }
+            if (x >= desc.Width || y >= desc.Height) {
+                fail("the depth render subrect is outside its texture");
+                continue;
+            }
+            width = std::min(width, desc.Width - x);
+            height = std::min(height, desc.Height - y);
+            D3D11_TEXTURE2D_DESC staging = desc;
+            staging.MipLevels = 1;
+            staging.ArraySize = 1;
+            staging.SampleDesc = {1, 0};
+            staging.Usage = D3D11_USAGE_STAGING;
+            staging.BindFlags = 0;
+            staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            staging.MiscFlags = 0;
+            ComPtr<ID3D11Texture2D> readback;
+            result = device.device->CreateTexture2D(&staging, nullptr, &readback);
+            if (FAILED(result)) {
+                fail(Failure("Creating the depth staging texture", result));
+                continue;
+            }
+            device.context->CopyResource(readback.Get(), texture.Get());
+            D3D11_MAPPED_SUBRESOURCE map{};
+            result = device.context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &map);
+            if (FAILED(result)) {
+                fail(Failure("Mapping the depth staging texture", result));
+                continue;
+            }
+            const std::filesystem::path path = folder_path / Utf8Path(eye.file_name);
+            const std::filesystem::path temporary = UniqueTemporaryPath(path);
+            bool wrote = false;
+            {
+                std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+                const auto* rows = static_cast<const std::uint8_t*>(map.pData);
+                for (std::uint32_t row = 0; out && row < height; ++row) {
+                    const std::uint8_t* line = rows + static_cast<std::size_t>(y + row) * map.RowPitch +
+                                               static_cast<std::size_t>(x) * sizeof(float);
+                    out.write(reinterpret_cast<const char*>(line), static_cast<std::streamsize>(width * sizeof(float)));
+                }
+                out.close();
+                wrote = static_cast<bool>(out);
+            }
+            device.context->Unmap(readback.Get(), 0);
+            if (!wrote) {
+                std::error_code ignored;
+                std::filesystem::remove(temporary, ignored);
+                fail("Writing the depth file failed");
+                continue;
+            }
+            std::uint32_t code = 0;
+            if (!ReplaceFileAtomically(temporary, path, &code)) {
+                fail("Moving the finished depth file to " + PathToUtf8(path) + " failed (error " +
+                     std::to_string(code) + ")");
+                continue;
+            }
+            eye.saved_x = x;
+            eye.saved_y = y;
+            eye.saved_width = width;
+            eye.saved_height = height;
+            eye.saved = true;
+        }
+        // The sidecar: what each raw file is, so it can be paired with its
+        // PNG and read (reversed-Z and near/far are the game's, unknown here).
+        std::string json = "{\n  \"format_version\": 1,\n  \"source\": \"mvcapture\",\n  \"display_time\": " +
+                           std::to_string(display_time) + ",\n  \"eyes\": [";
+        std::string files;
+        std::string first_error;
+        for (std::size_t eye_index = 0; eye_index < eyes.size(); ++eye_index) {
+            const GameDepthEye& eye = eyes[eye_index];
+            const mvcapture::SlotInfo& info = eye.have_saved_info ? eye.saved_info : eye.at_press;
+            const ScreenshotDepthCamera& camera = eye.request.camera;
+            const XrPosef& pose = camera.pose;
+            const XrFovf& fov = camera.fov;
+            if (eye.saved) {
+                files += (files.empty() ? "" : ", ") + PathToUtf8(folder_path / Utf8Path(eye.file_name));
+            } else if (first_error.empty()) {
+                first_error = eye.error;
+            }
+            json += std::string(eye_index == 0 ? "" : ",") +
+                    "\n    {\"eye\": \"" + std::string(1, eye.request.eye.letter) +
+                    "\", \"view_index\": " + std::to_string(eye.request.eye.view_index) +
+                    ", \"slot\": " + std::to_string(eye.slot) + ", \"ring\": " + std::to_string(info.ring_index) +
+                    ", \"frame_seq_at_press\": " + std::to_string(eye.at_press.frame_seq) +
+                    ", \"frame_seq_saved\": " + std::to_string(info.frame_seq) +
+                    ", \"fence_value\": " + std::to_string(info.fence_value) +
+                    ", \"generation\": " + std::to_string(info.generation) +
+                    ", \"depth_format_dxgi\": " + std::to_string(eye.format ? eye.format : info.depth_format) +
+                    ", \"depth_converted\": " + (info.depth_converted ? "true" : "false") +
+                    ", \"texture_width\": " + std::to_string(eye.texture_width) +
+                    ", \"texture_height\": " + std::to_string(eye.texture_height) +
+                    ", \"saved_x\": " + std::to_string(eye.saved_x) + ", \"saved_y\": " + std::to_string(eye.saved_y) +
+                    ", \"width\": " + std::to_string(eye.saved_width) +
+                    ", \"height\": " + std::to_string(eye.saved_height) +
+                    ", \"render_width\": " + std::to_string(info.render_width) +
+                    ", \"render_height\": " + std::to_string(info.render_height) +
+                    ", \"depth_base_x\": " + std::to_string(info.depth_base_x) +
+                    ", \"depth_base_y\": " + std::to_string(info.depth_base_y) +
+                    ", \"jitter_x\": " + JsonFloat(info.jitter_x) + ", \"jitter_y\": " + JsonFloat(info.jitter_y) +
+                    ", \"reset\": " + (info.reset ? "true" : "false") +
+                    ", \"camera\": {\"pose\": {\"orientation\": [" + JsonFloat(pose.orientation.x) + ", " +
+                    JsonFloat(pose.orientation.y) + ", " + JsonFloat(pose.orientation.z) + ", " +
+                    JsonFloat(pose.orientation.w) + "], \"position\": [" + JsonFloat(pose.position.x) + ", " +
+                    JsonFloat(pose.position.y) + ", " + JsonFloat(pose.position.z) +
+                    "]}, \"fov\": {\"angle_left\": " + JsonFloat(fov.angleLeft) +
+                    ", \"angle_right\": " + JsonFloat(fov.angleRight) + ", \"angle_up\": " + JsonFloat(fov.angleUp) +
+                    ", \"angle_down\": " + JsonFloat(fov.angleDown) +
+                    "}}, \"file\": \"" + JsonEscape(eye.file_name) + "\", \"saved\": " + (eye.saved ? "true" : "false") +
+                    ", \"error\": \"" + JsonEscape(eye.error) + "\"}";
+        }
+        json += "\n  ]\n}\n";
+        const std::filesystem::path json_path = folder_path / Utf8Path(json_name);
+        const std::filesystem::path json_temporary = UniqueTemporaryPath(json_path);
+        bool wrote_json = false;
+        {
+            std::ofstream out(json_temporary, std::ios::binary | std::ios::trunc);
+            out << json;
+            out.close();
+            wrote_json = static_cast<bool>(out);
+        }
+        std::uint32_t code = 0;
+        if (wrote_json && ReplaceFileAtomically(json_temporary, json_path, &code)) {
+            files += (files.empty() ? "" : ", ") + PathToUtf8(json_path);
+        }
+        if (!files.empty()) {
+            note(false, "Screenshot game depth saved: " + files +
+                            (first_error.empty() ? "" : " (one eye failed: " + first_error + ")"));
+        } else {
+            note(true, "Screenshot game depth not captured: " + first_error);
+        }
+    } catch (...) {
+        note(true, "Screenshot game depth not captured: saving the depth failed");
+    }
+}
+
+} // namespace
+
+bool CaptureScreenshotGameDepth(const std::vector<ScreenshotDepthEye>& eyes, XrTime display_time,
+                                const std::string& exe_name, ScreenshotFolderSource folder, Logger* logger,
+                                std::string& error) {
+    error.clear();
+    if (eyes.empty()) {
+        error = "no eye to save depth for";
+        return false;
+    }
+    if (!folder) {
+        error = "there is no folder to save to";
+        return false;
+    }
+    mvcapture::Reader& reader = GameDepthReader();
+    if (!reader.Get() && !reader.Open()) {
+        error = "the mvcapture capture DLL is not loaded";
+        return false;
+    }
+    const ScreenshotTime time = ScreenshotLocalTime();
+    std::string named = ScreenshotFileName(exe_name, time, 'L');
+    const std::string base = named.size() > 6 ? named.substr(0, named.size() - 6) : named;
+    std::vector<GameDepthEye> snapshots;
+    for (const ScreenshotDepthEye& request : eyes) {
+        std::uint32_t slot = request.eye.view_index;
+        if (GameDepthSlotsSwapped() && slot < 2) slot = 1 - slot;
+        if (slot >= mvcapture::kMaxSlots) continue;
+        mvcapture::SlotInfo info{};
+        if (!reader.ReadSlot(slot, info) || info.ring_index >= mvcapture::kRing) continue;
+        if (!info.depth_handle[info.ring_index] || !info.depth_format) continue;
+        GameDepthEye eye;
+        eye.request = request;
+        eye.slot = slot;
+        eye.at_press = info;
+        eye.file_name = base + "_" + std::string(1, request.eye.letter) + "_depth.raw";
+        snapshots.push_back(std::move(eye));
+    }
+    if (snapshots.empty()) {
+        error = "the capture DLL exports no depth (VECTORXR_MVCAPTURE_DEPTH=1 in the game?)";
+        return false;
+    }
+    if (game_depth_running_.fetch_add(1, std::memory_order_acq_rel) >= 2) {
+        game_depth_running_.fetch_sub(1, std::memory_order_acq_rel);
+        error = "a previous game depth save is still running";
+        return false;
+    }
+    const std::string json_name = base + "_depth.json";
+    try {
+        std::thread([job = std::move(snapshots), display_time, json_name, folder, logger]() mutable {
+            SaveScreenshotGameDepth(std::move(job), display_time, json_name, folder, logger);
+        }).detach();
+    } catch (...) {
+        game_depth_running_.fetch_sub(1, std::memory_order_acq_rel);
+        error = "could not start the game depth save thread";
+        return false;
+    }
+    return true;
 }
 
 } // namespace depthxr
