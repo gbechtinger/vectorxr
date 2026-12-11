@@ -765,11 +765,10 @@ void SaveScreenshotGameDepth(std::vector<GameDepthEye> eyes, XrTime display_time
             fence = block ? GameDepthFence(device, block->fence_handle) : nullptr;
         }
         for (GameDepthEye& eye : eyes) {
-            // The ring may have turned while this save queued: save the
-            // newest published evaluation, and say which one it was.
-            mvcapture::SlotInfo info = eye.at_press;
-            mvcapture::SlotInfo fresh{};
-            if (reader.ReadSlot(eye.slot, fresh) && fresh.frame_seq >= info.frame_seq) info = fresh;
+            // The press's own evaluation (snapshotted in
+            // CaptureScreenshotGameDepth), never a newer one: the PNGs and
+            // the depth must be the same frame.
+            const mvcapture::SlotInfo info = eye.at_press;
             eye.saved_info = info;
             eye.have_saved_info = true;
             // One immediate context, used by one save at a time.
@@ -793,6 +792,15 @@ void SaveScreenshotGameDepth(std::vector<GameDepthEye> eyes, XrTime display_time
                     fail("the capture DLL's copy did not finish in time");
                     continue;
                 }
+            }
+            // Same ring again means the press's frame was overwritten while
+            // this save queued: say so instead of saving a newer frame under
+            // the press's name.
+            mvcapture::SlotInfo fresh{};
+            if (reader.ReadSlot(eye.slot, fresh) &&
+                fresh.frame_seq >= info.frame_seq + mvcapture::kRing) {
+                fail("the depth frame was overwritten before it could be read");
+                continue;
             }
             ComPtr<ID3D11Texture2D> texture;
             HRESULT result = device.device1->OpenSharedResource1(
