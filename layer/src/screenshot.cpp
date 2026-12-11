@@ -673,10 +673,12 @@ bool EnsureGameDepthDevice(GameDepthDevice& out, std::string& error) {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     D3D_FEATURE_LEVEL level{};
-    result = SUCCEEDED(result) || adapter
-                 ? D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-                                     D3D11_SDK_VERSION, &device, &level, &context)
-                 : result;
+    // With an explicit adapter the driver type is UNKNOWN (HARDWARE there
+    // is E_INVALIDARG); without one, HARDWARE picks the default adapter.
+    result = adapter ? D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
+                                         D3D11_SDK_VERSION, &device, &level, &context)
+                     : D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+                                         D3D11_SDK_VERSION, &device, &level, &context);
     if (FAILED(result)) {
         error = Failure("Creating the device for the game depth", result);
         return false;
