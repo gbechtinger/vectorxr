@@ -9,6 +9,9 @@ app/src-tauri/resources/vectorxr-layer/
 *.suo
 *.VC.db
 *.VC.opendb
+*.obj
+*.pdb
+*.ilk
 *.nupkg
 .tmp/
 libraries/
@@ -35,3 +38,4 @@ local-signing/
 logs/
 
 mvcapture/include/nvsdk_ngx*.h
+turbo-trace-tests/
