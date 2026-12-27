@@ -45,16 +45,24 @@ The Tauri UI is not changed (only the layer DLL is distributed).
 
 ## Environment variables
 
+### Minimum run
+
+**None are required.** With `mvcapture` in the game's folder and DLSS on, the layer uses the game's vectors
+automatically, and `HOLD_UNTRUSTED` and the photometric neighbourhood are on by default. Without the DLL the layer
+measures the motion as upstream does.
+
+### Optional
+
 Read by the **layer** (the VR app's process):
 
 | Variable | Effect |
 | --- | --- |
-| `VECTORXR_FRAMEGEN_GAME_MOTION=0` | Do not use the game's vectors. |
-| `VECTORXR_FRAMEGEN_GAME_MOTION_ONLY=1` | Without the vectors nothing is generated; real frames are shown as they are. |
+| `VECTORXR_FRAMEGEN_GAME_MOTION=0` | Do not use the game's vectors, even with the DLL present. |
 | `VECTORXR_FRAMEGEN_GAME_MOTION_WITH_OSD=1` | Fork changes live only while the OSD is shown (A/B). |
 | `VECTORXR_FRAMEGEN_HOLD_UNTRUSTED=0` | Turn `HOLD_UNTRUSTED` off. |
 | `VECTORXR_FRAMEGEN_PHOTOMETRIC_NEIGHBORHOOD=0` | Turn the photometric neighbourhood off. |
 | `VECTORXR_FRAMEGEN_CONFIDENCE_FACTORS=1` | Debug view of the confidence factors (red = photometric disagreement). |
+| `VECTORXR_FRAMEGEN_GAME_MOTION_ONLY=1` | Without the vectors nothing is generated; real frames are shown as they are. |
 | `VECTORXR_FRAMEGEN_GAME_MOTION_FORCE=1` | Experiment: keep the best game vector even where no motion matches better. |
 | `VECTORXR_FRAMEGEN_GAME_MOTION_FLIP=1` | Experiment: reverse the vectors' direction. |
 | `VECTORXR_FRAMEGEN_GAME_MOTION_SWAP=1` | Experiment: swap the eyes' vector slots. |
